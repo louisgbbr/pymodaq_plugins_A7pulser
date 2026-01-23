@@ -1,199 +1,247 @@
+from typing import Union, List
+from pymodaq.control_modules.move_utility_classes import DAQ_Move_base, comon_parameters_fun, main, DataActuatorType
+from pymodaq.utils.parameter import Parameter
+from pymodaq.control_modules.move_utility_classes import DataActuator
+import pyvisa
 
-from typing import Union, List, Dict
-from pymodaq.control_modules.move_utility_classes import (DAQ_Move_base, comon_parameters_fun,
-                                                          main, DataActuatorType, DataActuator)
+from qtpy.QtCore import Signal
+import warnings
 
-from pymodaq_utils.utils import ThreadCommand  # object used to send info back to the main thread
-from pymodaq_gui.parameter import Parameter
-
-#  TODO:
-#  Replace the following fake import with the import of the real Python wrapper of your instrument. Here we suppose that
-#  the wrapper is in the hardware directory, but it could come from an external librairy like pylablib or pymeasure.
-from pymodaq_plugins_template.hardware.python_wrapper_file_of_your_instrument import PythonWrapperObjectOfYourInstrument
-
-# TODO:
-# (1) change the name of the following class to DAQ_Move_TheNameOfYourChoice
-# (2) change the name of this file to daq_move_TheNameOfYourChoice ("TheNameOfYourChoice" should be the SAME
-#     for the class name and the file name.)
-# (3) this file should then be put into the right folder, namely IN THE FOLDER OF THE PLUGIN YOU ARE DEVELOPING:
-#     pymodaq_plugins_my_plugin/daq_move_plugins
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
-class DAQ_Move_Template(DAQ_Move_base):
-    """ Instrument plugin class for an actuator.
-    
-    This object inherits all functionalities to communicate with PyMoDAQ’s DAQ_Move module through inheritance via
-    DAQ_Move_base. It makes a bridge between the DAQ_Move module and the Python wrapper of a particular instrument.
+# ---------------- Pulser classes -----------------
+class A7_pulser_channel:
+    def __init__(self, parent, channel):
+        self.pulser = parent
+        self.index = channel
+        self.source_dict = {"OFF": 0, "TRIG": 1, "GATE": 2, "TRIG AND GATE": 3, "INTERNAL": 4}
+        self.current_source = 'OFF'
+        self.current_divider = 0
+        self.current_delay = 0.0
+        self.current_width = 0.0
 
-    TODO Complete the docstring of your plugin with:
-        * The set of controllers and actuators that should be compatible with this instrument plugin.
-        * With which instrument and controller it has been tested.
-        * The version of PyMoDAQ during the test.
-        * The version of the operating system.
-        * Installation instructions: what manufacturer’s drivers should be installed to make it run?
+    def set_source(self, source):
+        if source not in self.source_dict:
+            raise ValueError(f"channel source {source} is not supported")
+        addr = 0x0100 + self.index
+        self.pulser.write_register(addr, self.source_dict[source])
+        self.current_source = source
 
-    Attributes:
-    -----------
-    controller: object
-        The particular object that allow the communication with the hardware, in general a python wrapper around the
-         hardware library.
-         
-    # TODO add your particular attributes here if any
+    def set_divider(self, divider):
+        addr = 0x0110 + self.index
+        self.pulser.write_register(addr, divider)
+        self.current_divider = divider
 
-    """
-    is_multiaxes = False  # TODO for your plugin set to True if this plugin is controlled for a multiaxis controller
-    _axis_names: Union[List[str], Dict[str, int]] = ['Axis1', 'Axis2']  # TODO for your plugin: complete the list
-    _controller_units: Union[str, List[str]] = 'mm'  # TODO for your plugin: put the correct unit here, it could be
-    # TODO  a single str (the same one is applied to all axes) or a list of str (as much as the number of axes)
-    _epsilon: Union[float, List[float]] = 0.1  # TODO replace this by a value that is correct depending on your controller
-    # TODO it could be a single float of a list of float (as much as the number of axes)
-    data_actuator_type = DataActuatorType.DataActuator  # wether you use the new data style for actuator otherwise set this
-    # as  DataActuatorType.float  (or entirely remove the line)
+    def set_delay(self, delay):
+        # If delay is callable (method), call it
+        if callable(delay):
+            delay = delay()
+        # If delay is a DataActuator, extract numeric value
+        if hasattr(delay, 'value'):
+            delay = delay.value
 
-    params = [   # TODO for your custom plugin: elements to be added here as dicts in order to control your custom stage
-                ] + comon_parameters_fun(is_multiaxes, axis_names=_axis_names, epsilon=_epsilon)
-    # _epsilon is the initial default value for the epsilon parameter allowing pymodaq to know if the controller reached
-    # the target value. It is the developer responsibility to put here a meaningful value
+        delayWord = int(delay * 1e9)
+        delayWordLSB = delayWord & 0x0000FFFF
+        delayWordMSB = (delayWord & 0xFFFF0000) >> 16
+        addr_lsb = 0x0120 + self.index
+        addr_msb = 0x0130 + self.index
+        self.pulser.write_register(addr_lsb, "{:04X}".format(delayWordLSB))
+        self.pulser.write_register(addr_msb, "{:04X}".format(delayWordMSB))
+        self.current_delay = delay
 
-    def ini_attributes(self):
-        #  TODO declare the type of the wrapper (and assign it to self.controller) you're going to use for easy
-        #  autocompletion
-        self.controller: PythonWrapperObjectOfYourInstrument = None
+    def set_width(self, width):
+        widthWord = int(width * 1e9)
+        widthWordLSB = widthWord & 0x0000FFFF
+        widthWordMSB = (widthWord & 0xFFFF0000) >> 16
+        addr_lsb = 0x0140 + self.index
+        addr_msb = 0x0150 + self.index
+        self.pulser.write_register(addr_lsb, "{:04X}".format(widthWordLSB))
+        self.pulser.write_register(addr_msb, "{:04X}".format(widthWordMSB))
+        self.current_width = width
 
-        #TODO declare here attributes you want/need to init with a default value
-        pass
 
-    def get_actuator_value(self):
-        """Get the current value from the hardware with scaling conversion.
+class A7_pulser:
+    def __init__(self, COM_PORT):
+        rm = pyvisa.ResourceManager()
+        self.rs232 = rm.open_resource(COM_PORT)
+        self.rs232.baud_rate = 115200
+        self.rs232.read_termination = '\n'
+        self.rs232.write_termination = ''
+        self.rs232.send_end = False
+        self.rs232.query_delay = 0.05
+        self.channel = [A7_pulser_channel(self, 3 - i) for i in range(4)]
 
-        Returns
-        -------
-        float: The position obtained after scaling conversion.
-        """
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        pos = DataActuator(data=self.controller.your_method_to_get_the_actuator_value(),  # when writing your own plugin replace this line
-                           units=self.axis_unit)
-        pos = self.get_position_with_scaling(pos)
-        return pos
-
-    def user_condition_to_reach_target(self) -> bool:
-        """ Implement a condition for exiting the polling mechanism and specifying that the
-        target value has been reached
-
-       Returns
-        -------
-        bool: if True, PyMoDAQ considers the target value has been reached
-        """
-        # TODO either delete this method if the usual polling is fine with you, but if need you can
-        #  add here some other condition to be fullfilled either a completely new one or
-        #  using or/and operations between the epsilon_bool and some other custom booleans
-        #  for a usage example see DAQ_Move_brushlessMotor from the Thorlabs plugin
-        return True
+    def write_register(self, addr, value):
+        if type(addr) != str: addr = "{:04X}".format(addr)
+        if type(value) != str: value = "{:04X}".format(value)
+        self.rs232.query(addr + "g")
+        self.rs232.read()
+        self.rs232.query(value + "w")
+        returnval = self.rs232.read()
+        if returnval[:3] != "D:=" or returnval[3:7] != value:
+            return -1
+        return 0
 
     def close(self):
-        """Terminate the communication protocol"""
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        if self.is_master:
-            #  self.controller.your_method_to_terminate_the_communication()  # when writing your own plugin replace this line
-            ...
+        self.rs232.close()
 
-    def commit_settings(self, param: Parameter):
-        """Apply the consequences of a change of value in the detector settings
 
-        Parameters
-        ----------
-        param: Parameter
-            A given parameter (within detector_settings) whose value has been changed by the user
-        """
-        ## TODO for your custom plugin
-        if param.name() == 'axis':
-            self.axis_unit = self.controller.your_method_to_get_correct_axis_unit()
-            # do this only if you can and if the units are not known beforehand, for instance
-            # if the motors connected to the controller are of different type (mm, µm, nm, , etc...)
-            # see BrushlessDCMotor from the thorlabs plugin for an exemple
+# ---------------- DAQ_Move plugin -----------------
+class DAQ_Move_A7_pulser(DAQ_Move_base):
+    moving_done = Signal()
+    is_multiaxes = True
+    _axis_names: Union[List[str], List[int]] = ['A', 'B', 'C', 'D']
+    _controller_units: Union[str, List[str]] = 's'
+    _epsilon: Union[float, List[float]] = 1e-9
+    data_actuator_type = DataActuatorType.DataActuator
 
-        elif param.name() == "a_parameter_you've_added_in_self.params":
-           self.controller.your_method_to_apply_this_param_change()
-        else:
-            pass
+    milli = 1e-3
+    laser_frequency = 1000
+    pulse_period = 1 / laser_frequency
+
+    # Create parameter tree
+    params = [{
+        'title': 'Move settings', 'name': 'move_settings', 'type': 'group', 'children': []
+    }]
+
+    channel_values = {
+        'A': {'source': 'TRIG', 'divider': 0, 'delay': 3e-6, 'width': 1e-6},
+        'B': {'source': 'TRIG', 'divider': 0, 'delay': 4e-6, 'width': 1e-6},
+        'C': {'source': 'TRIG', 'divider': 0, 'delay': 1e-6, 'width': 1e-6},
+        'D': {'source': 'TRIG', 'divider': 0, 'delay': 18 * pulse_period / 20, 'width': pulse_period / 20},
+    }
+
+    for ch in ['A', 'B', 'C', 'D']:
+        vals = channel_values[ch]
+        params[0]['children'] += [
+            {'title': f'Channel {ch} Source', 'name': f'source_{ch}', 'type': 'list',
+             'limits': ['OFF', 'TRIG', 'GATE', 'TRIG AND GATE', 'INTERNAL'], 'value': vals['source']},
+            {'title': f'Channel {ch} Divider', 'name': f'divider_{ch}', 'type': 'int',
+             'value': vals['divider'], 'min': 0, 'step': 1},
+            {'title': f'Channel {ch} Delay [s]', 'name': f'delay_{ch}', 'type': 'float',
+             'value': vals['delay'], 'step': 500e-6, 'min': 0, 'scannable': True},
+            {'title': f'Channel {ch} Width [s]', 'name': f'width_{ch}', 'type': 'float',
+             'value': vals['width'], 'step': 1e-6, 'min': 0},
+        ]
+    params[0]['children'] += [
+        {'title': 'Trigger Update Every N Points', 'name': 'trigger_update_period',
+         'type': 'int', 'value': 50, 'min': 1},
+    ]
+    # Add common axes parameters
+    params += comon_parameters_fun(is_multiaxes=True, axis_names=['A', 'B', 'C', 'D'], epsilon=1e-9)
+
+    def ini_attributes(self):
+        self.controller: A7_pulser = None
+        self.scanned_channel = 'C'  # default scanned channel
+        self.global_counter = 0  # initialize counter
+        self.config = 1
+        self.trigger_update_period = 50
 
     def ini_stage(self, controller=None):
-        """Actuator communication initialization
-
-        Parameters
-        ----------
-        controller: (object)
-            custom object of a PyMoDAQ plugin (Slave case). None if only one actuator by controller (Master case)
-
-        Returns
-        -------
-        info: str
-        initialized: bool
-            False if initialization failed otherwise True
-        """
-        raise NotImplementedError  # TODO when writing your own plugin remove this line and modify the ones below
-        if self.is_master:  # is needed when controller is master
-            self.controller = PythonWrapperObjectOfYourInstrument(arg1, arg2, ...) #  arguments for instantiation!)
-            initialized = self.controller.a_method_or_atttribute_to_check_if_init()  # todo
-            # todo: enter here whatever is needed for your controller initialization and eventual
-            #  opening of the communication channel
-        else:
-            self.controller = controller
+        self.ini_stage_init(slave_controller=controller)
+        from pyvisa import ResourceManager
+        rm = ResourceManager()
+        ports = rm.list_resources()
+        if len(ports) == 0:
+            return "No COM port detected", False
+        print(ports[0])
+        com_port = ports[0]
+        try:
+            self.controller = A7_pulser(com_port)
+            info = f"A7 Pulser initialized on {com_port}"
             initialized = True
-
-        info = "Whatever info you want to log"
+        except Exception as e:
+            info = str(e)
+            initialized = False
         return info, initialized
 
-    def move_abs(self, value: DataActuator):
-        """ Move the actuator to the absolute target defined by value
+    def commit_settings(self, param: Parameter):
+        if self.controller is None:
+            return
+        elif param.name() == 'trigger_update_period':
+            self.trigger_update_period = param.value()
+        for i, ch in enumerate(['A', 'B', 'C', 'D']):
+            if param.name() == f'source_{ch}':
+                self.controller.channel[i].set_source(param.value())
+            elif param.name() == f'divider_{ch}':
+                self.controller.channel[i].set_divider(param.value())
+            elif param.name() == f'delay_{ch}':
+                self.controller.channel[i].set_delay(param.value())
+            elif param.name() == f'width_{ch}':
+                self.controller.channel[i].set_width(param.value())
 
-        Parameters
-        ----------
-        value: (float) value of the absolute target positioning
-        """
+    def get_actuator_value(self):
+        """Return current value of scanned parameter (e.g., channel C delay)."""
+        if self.controller is None:
+            return DataActuator(data=0.0)
+        # Use the scanned channel (here 'C') to get the current delay
+        ch_index = ['A', 'B', 'C', 'D'].index(self.scanned_channel)
+        value = self.controller.channel[ch_index].current_delay
+        return DataActuator(data=value)
 
-        value = self.check_bound(value)  #if user checked bounds, the defined bounds are applied here
-        self.target_value = value
-        value = self.set_position_with_scaling(value)  # apply scaling if the user specified one
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        self.controller.your_method_to_set_an_absolute_value(value.value(self.axis_unit))  # when writing your own plugin replace this line
-        self.emit_status(ThreadCommand('Update_Status', ['Some info you want to log']))
+    # Required DAQ_Move_base methods (empty)
 
-    def move_rel(self, value: DataActuator):
-        """ Move the actuator to the relative target actuator value defined by value
+    def move_abs(self, value):
+        if self.controller is None:
+            return
+        ch_index = ['A', 'B', 'C', 'D'].index('C')
+        if hasattr(value, 'value'):
+            value = value.value
+        self.controller.channel[ch_index].set_delay(value)
 
-        Parameters
-        ----------
-        value: (float) value of the relative target positioning
-        """
-        value = self.check_bound(self.current_position + value) - self.current_position
-        self.target_value = value + self.current_position
-        value = self.set_position_relative_with_scaling(value)
+        # Emit move_done_signal with current actuator value
+        current = self.controller.channel[ch_index].current_delay
+        print(f"[DEBUG] move_abs emitting move_done_signal with value: {current}")
 
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        self.controller.your_method_to_set_a_relative_value(value.value(self.axis_unit))  # when writing your own plugin replace this line
-        self.emit_status(ThreadCommand('Update_Status', ['Some info you want to log']))
+        # 3️⃣ Every N points, update Channel A delay independently
+        if self.global_counter % self.trigger_update_period == 0 and self.config == 0:
+            self.config = 1
+            if self.global_counter == 0:
+                new_delay = 3.7e-6
+            else:
+                new_delay = 503e-6  # 2.0025kHz on AWG is 499.3us so it should be the difference in betweeen the two
+            ch_A_index = ['A', 'B', 'C', 'D'].index('A')
+            self.controller.channel[ch_A_index].set_delay(new_delay)
+            print(f"[GLOBAL COUNTER] Updated Channel A delay to {new_delay:.3e}s "
+                  f"at point #{self.global_counter}")
+        elif self.global_counter % self.trigger_update_period == 0 and self.config == 1:
+            self.config = 0
+            ch_A_index = ['A', 'B', 'C', 'D'].index('A')
+            new_delay = 3.7e-6
+            self.controller.channel[ch_A_index].set_delay(new_delay)
+            print(f"[GLOBAL COUNTER] Updated Channel A delay to {new_delay:.3e}s "
+                  f"at point #{self.global_counter}")
+        else:
+            pass
+        self.global_counter += 1
+        self.move_done_signal.emit(DataActuator(data=current))
+
+    def move_rel(self, value):
+        if self.controller is None:
+            return
+        ch_index = ['A', 'B', 'C', 'D'].index('C')
+        current_delay = self.controller.channel[ch_index].current_delay
+        new_delay = current_delay + value
+        self.controller.channel[ch_index].set_delay(new_delay)
+
+        # Emit move_done_signal with current actuator value
+        self.move_done_signal.emit(DataActuator(data=new_delay))
+        print(f"[DEBUG] move_rel emitting move_done_signal with value: {new_delay}")
 
     def move_home(self):
-        """Call the reference method of the controller"""
-
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        self.controller.your_method_to_get_to_a_known_reference()  # when writing your own plugin replace this line
-        self.emit_status(ThreadCommand('Update_Status', ['Some info you want to log']))
+        pass
 
     def stop_motion(self):
-        """Stop the actuator and emits move_done signal"""
+        pass
 
-        ## TODO for your custom plugin
-        raise NotImplementedError  # when writing your own plugin remove this line
-        self.controller.your_method_to_stop_positioning()  # when writing your own plugin replace this line
-        self.emit_status(ThreadCommand('Update_Status', ['Some info you want to log']))
+    def close(self):
+        if self.controller is not None:
+            self.controller.close()
+            self.controller = None
 
 
 if __name__ == '__main__':
     main(__file__)
+
+
